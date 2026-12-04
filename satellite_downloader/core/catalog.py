@@ -351,8 +351,8 @@ CURATED: list[Collection] = [
             "swir16": "B11",
             "swir22": "B12",
         },
-        note="From Processing Baseline 04.00 (2022-01-25) the values carry "
-        "an offset of +1000 (reflectance = (DN − 1000) / 10000).",
+        note="Reflectance = DN / 10000 for all dates: the offset of +1000 since "
+        "Processing Baseline 04.00 is removed.",
         interval=("2015-06-27T00:00:00Z", None),
     ),
     Collection(

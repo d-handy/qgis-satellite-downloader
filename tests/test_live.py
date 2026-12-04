@@ -99,6 +99,30 @@ class LiveTest(unittest.TestCase):
     def setUpClass(cls):
         shutil.rmtree(qgis_app.OUTPUT, ignore_errors=True)
 
+    # -- Sentinel-2 offset: one scale before and since baseline 04.00 ----------
+
+    def test_sentinel2_scale_agrees_between_catalogues(self):
+        # Earth Search sentinel-2-l2a is already corrected and never changed here,
+        # so it is an independent reference for the same acquisition.
+        for day in ("2021-07-18", "2022-07-18", "2025-07-19"):
+            medians = {}
+            for key, asset in (
+                ("s2-l2a", "B04"),
+                ("earthsearch:sentinel-2-l2a", "red"),
+                ("earthsearch:sentinel-2-c1-l2a", "red"),
+            ):
+                items, _ = search(key, COLOGNE, day, day, n=10)
+                self.assertTrue(items, (key, day))
+                d, messages = run(key, COLOGNE, items, [asset], sub=f"s2-scale-{day}")
+                self.assertTrue(d.result.outputs, messages)
+                ds = gdal.Open(d.result.outputs[0])
+                arr = ds.GetRasterBand(1).ReadAsArray()
+                ds = None
+                medians[key] = float(np.median(arr[arr > 0]))
+            with self.subTest(day, medians=medians):
+                spread = max(medians.values()) - min(medians.values())
+                self.assertLess(spread, 50)  # 0.005 reflectance; the offset is 1000
+
     # -- regression: CBERS scenes outside their footprint (user report) -------
 
     def test_cbers_bbox_only_match_is_discarded(self):

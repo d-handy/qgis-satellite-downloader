@@ -6,6 +6,21 @@ All notable changes to this plugin. The format follows
 `satellite_downloader/metadata.txt`; the short `changelog=` line there is what QGIS shows
 in the plugin manager, so keep both in step when releasing.
 
+## [Unreleased]
+
+### Changed
+
+- Sentinel-2 L2A scenes are written as reflectance = DN / 10000 for all dates. If you
+  subtracted 1000 from newer scenes yourself, stop doing so for files made from now on.
+- Results made with earlier versions are downloaded again once instead of being reused.
+
+### Fixed
+
+- Sentinel-2 L2A time series and mosaics no longer jump by 1000 (0.1 reflectance) between
+  scenes processed before and since baseline 04.00. This also distorted indices such as
+  NDVI. Affected: Planetary Computer, INPE, Collection 1 of Earth Search and Digital Earth
+  Africa, and pre-Collection 1 of Earth Search.
+
 ## [0.5.0]
 
 ### Added

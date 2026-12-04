@@ -20,6 +20,7 @@ from satellite_downloader.core import (
     clouds,
     geometry,
     places,
+    radiometry,
     recipes,
     stac,
 )
@@ -747,8 +748,8 @@ class PipelineResamplingTest(unittest.TestCase):
         self.assertEqual(left, [])
 
 
-class PipelineBehaviourTest(unittest.TestCase):
-    """Output grid, CRS choice, file contents and retries of ``Downloader``."""
+class _PipelineCase(unittest.TestCase):
+    """Builds local scenes and runs ``Downloader`` on them."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -795,6 +796,10 @@ class PipelineBehaviourTest(unittest.TestCase):
             **kw,
         )
         return _LocalDownloader(job, QgsFeedback(), lambda m, _l: self.logs.append(m))
+
+
+class PipelineBehaviourTest(_PipelineCase):
+    """Output grid, CRS choice, file contents and retries of ``Downloader``."""
 
     def test_output_grid_follows_the_source_origin(self):
         # Source pixels start 3 m and 7 m off the multiples of 10 m. Snapping to
@@ -995,6 +1000,112 @@ class PipelineBehaviourTest(unittest.TestCase):
 
     def test_long_names_are_cut(self):
         self.assertEqual(len(safe_name("x" * 400)), 150)
+
+
+class Sentinel2OffsetTest(_PipelineCase):
+    """Reflectance = DN / 10000 for every processing baseline."""
+
+    OLD = {"s2:processing_baseline": "03.00", "proj:code": _UTM32}
+    NEW = {"s2:processing_baseline": "05.11", "proj:code": _UTM32}
+
+    def s2(self, key: str = "s2-l2a", **kw) -> Collection:
+        return dataclasses.replace(COLLECTIONS_BY_KEY[key], **kw)
+
+    def dn(self, name: str, value, **kw) -> str:
+        values = np.full((_SIZE, _SIZE), value, np.uint16)
+        return self.raster(name, values, data_type=gdal.GDT_UInt16, **kw)
+
+    def pixels(self, collection, items, assets=("B04",), **kw) -> np.ndarray:
+        result = self.downloader(collection, items, list(assets), **kw).run()
+        self.assertEqual((result.failures, len(result.outputs)), (0, 1), self.logs)
+        self.path = result.outputs[0]
+        ds = gdal.Open(self.path)
+        out = ds.ReadAsArray()
+        ds = None
+        return out
+
+    def test_same_ground_gives_same_values_before_and_after(self):
+        old = self.item("old", {"B04": self.dn("old.tif", 800)}, **self.OLD)
+        new = self.item("new", {"B04": self.dn("new.tif", 1800)}, **self.NEW)
+        for item in (old, new):
+            with self.subTest(item["id"]):
+                self.assertEqual(set(self.pixels(self.s2(), [item]).flat), {800})
+
+    def test_baselines_share_a_mosaic_without_a_step(self):
+        left = np.full(_SIZE, 800)
+        left[_SIZE // 2 :] = 0  # tile edge: nodata on the right half
+        items = [
+            self.item("new", {"B04": self.dn("new.tif", 1800)}, **self.NEW),
+            self.item("old", {"B04": self.dn("old.tif", left)}, **self.OLD),
+        ]
+        job = self.downloader(self.s2(group_by=()), items, ["B04"])
+        job.job.mosaic_by_date = True
+        result = job.run()
+        self.assertEqual(len(result.outputs), 1, self.logs)
+        ds = gdal.Open(result.outputs[0])
+        self.assertEqual(set(ds.ReadAsArray().flat), {800})
+        ds = None
+
+    def test_nodata_saturation_and_dark_pixels(self):
+        row = np.resize([0, 1, 999, 1000, 1001, 1002, 12345, 65534, 65535], _SIZE)
+        src = self.dn("a.tif", row)
+        out = self.pixels(self.s2(), [self.item("s", {"B04": src}, **self.NEW)])
+        self.assertEqual(set(out.flat), {0, 1, 2, 11345, 64534, 65535})
+
+    def test_coarser_output_reads_overviews_of_shifted_scenes(self):
+        src = self.dn("a.tif", 1800, overviews="AVERAGE")
+        item = self.item("s", {"B04": src}, **self.NEW)
+        out = self.pixels(self.s2(), [item], resolution_m=40.0, resampling="bilinear")
+        self.assertEqual(set(out.flat), {800})
+
+    def test_offset_in_the_header_is_not_applied_twice(self):
+        # Collection 1 files declare scale and offset, which QGIS applies
+        src = self.dn("c1.tif", 1800)
+        ds = gdal.Open(src, gdal.GA_Update)
+        ds.GetRasterBand(1).SetScale(0.0001)
+        ds.GetRasterBand(1).SetOffset(-0.1)
+        ds = None
+        c = self.s2("earthsearch:sentinel-2-c1-l2a")
+        out = self.pixels(c, [self.item("s", {"red": src}, **self.NEW)], ["red"])
+        self.assertEqual(set(out.flat), {800})
+        ds = gdal.Open(self.path)
+        band = ds.GetRasterBand(1)
+        self.assertEqual(band.GetScale(), 0.0001)
+        self.assertIn(band.GetOffset(), (None, 0.0))
+        band = ds = None
+
+    def test_corrected_catalogues_and_other_bands_stay_unchanged(self):
+        src = self.dn("a.tif", 1800)
+        for key, asset in (
+            ("earthsearch:sentinel-2-l2a", "red"),  # pixels already corrected
+            ("deafrica:s2_l2a", "B04"),
+            ("s2-l2a", "AOT"),
+            ("s2-l2a", "WVP"),
+        ):
+            with self.subTest(key=key, asset=asset):
+                item = self.item(f"{asset}-{key[:4]}", {asset: src}, **self.NEW)
+                out = self.pixels(self.s2(key), [item], [asset])
+                self.assertEqual(set(out.flat), {1800})
+
+    def test_baseline_from_the_product_name(self):
+        name = "S2A_MSIL2A_20220621T133201_N0400_R081_T22LHH_20220621T182715"
+        item = self.item(name, {"B04": self.dn("a.tif", 1800)}, **{"proj:code": _UTM32})
+        out = self.pixels(self.s2("bdc:S2_L2A-1"), [item])
+        self.assertEqual(set(out.flat), {800})
+        with open(os.path.splitext(self.path)[0] + ".json", encoding="utf-8") as fh:
+            self.assertEqual(
+                json.load(fh)["s2_offset"],
+                {name: {"baseline": "04.00", "added": -1000}},
+            )
+
+    def test_unknown_baseline_is_left_alone_and_reported(self):
+        item = self.item("s", {"B04": self.dn("a.tif", 1800)}, **{"proj:code": _UTM32})
+        self.assertEqual(set(self.pixels(self.s2(), [item]).flat), {1800})
+        self.assertTrue(any("baseline unknown" in m for m in self.logs), self.logs)
+
+    def test_listed_collections_exist(self):
+        offered = {(c.provider, c.collection_id) for c in COLLECTIONS_BY_KEY.values()}
+        self.assertLessEqual(radiometry.OFFSET_IN_PIXELS, offered)
 
 
 class CategoricalRulesTest(unittest.TestCase):

@@ -30,8 +30,14 @@
 
 ## Notes on values
 
-- **Sentinel-2 L2A**: since processing baseline 04.00 (25 Jan 2022), reflectance =
-  (DN − 1000) / 10000; before that, DN / 10000.
+- **Sentinel-2 L2A** (Planetary Computer, Earth Search, INPE, Digital Earth Africa):
+  reflectance = DN / 10000 for all dates. ESA adds 1000 to the values since processing
+  baseline 04.00 (25 Jan 2022, and in older scenes that were reprocessed). The plugin
+  removes it where the provider has not, so scenes from before and after can be compared.
+  - Reflectance at or below zero becomes 1, because 0 means NoData.
+  - Where the plugin handles the offset, the `.json` lists the baseline and the value added
+    per scene. If the baseline is unknown, the values stay unchanged and the log says so.
+  - Mosaics and products that providers derive from Sentinel-2 are not changed.
 - **Landsat C2 L2 SR**: reflectance = DN × 0.0000275 − 0.2.
 - **Sentinel-1 RTC**: expert mode delivers linear backscatter; the Radar recipe adds dB.
 - The default resampling is `nearest`, so class bands stay unchanged.

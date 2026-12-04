@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 from osgeo import gdal, ogr, osr
 from qgis.core import Qgis, QgsFeedback
 
-from . import geometry, stac
+from . import geometry, radiometry, stac
 from .catalog import MODE_RAW, Collection, Provider
 from .text import plural
 from .version import PLUGIN_VERSION
@@ -53,7 +53,7 @@ _MAX_HEADER_PROBES = 10
 # Part of every output file name. Raise it when the same settings would now
 # produce different pixels (warping, nodata, grid, band order …), so earlier
 # results are not reused as if they were current.
-PIPELINE_VERSION = 1
+PIPELINE_VERSION = 2
 
 LogFn = Callable[[str, Qgis.MessageLevel], None]
 
@@ -324,6 +324,43 @@ class Downloader:
             item["assets"][asset]["href"], self.feedback
         )
 
+    def _warp_source(self, item: dict, asset: str) -> str:
+        """``_source``, with the Sentinel-2 offset removed where the pixels have it."""
+        source = self._source(item, asset)
+        if radiometry.applies_to(self.job.collection, asset) and radiometry.offset(
+            item
+        ):
+            return radiometry.without_offset(source)
+        return source
+
+    def _s2_offsets(self, items: list[dict]) -> dict[str, dict]:
+        """Baseline and added value per scene; empty where no band has an offset."""
+        c = self.job.collection
+        if not any(radiometry.applies_to(c, a) for a in self.job.assets):
+            return {}
+        return {
+            it["id"]: {
+                "baseline": radiometry.baseline(it),
+                "added": radiometry.offset(it),
+            }
+            for it in sorted(items, key=lambda it: it["id"])
+        }
+
+    def _log_s2_offsets(self) -> None:
+        added = [v["added"] for v in self._s2_offsets(self.job.items).values()]
+        shifted, unknown = sum(1 for a in added if a), added.count(None)
+        if shifted:
+            self.log(
+                f"Sentinel-2 offset of 1000 removed from {plural(shifted, 'scene')}: "
+                "reflectance = DN / 10000."
+            )
+        if unknown:
+            self.log(
+                f"Processing baseline unknown for {plural(unknown, 'scene')}: values "
+                "are unchanged and may be 1000 too high.",
+                Qgis.MessageLevel.Warning,
+            )
+
     def _open(self, item: dict, asset: str) -> gdal.Dataset:
         return gdal.Open(self._source(item, asset))
 
@@ -500,7 +537,9 @@ class Downloader:
 
     def _params(self, items: list[dict], bounds) -> dict:
         job = self.job
+        offsets = self._s2_offsets(items)
         return {
+            **({"s2_offset": offsets} if offsets else {}),
             "pipeline": PIPELINE_VERSION,
             "provider": job.provider.stac_url,
             "collection": job.collection.collection_id,
@@ -522,6 +561,7 @@ class Downloader:
         n_assets = len(self.job.assets)
         steps = max(1, len(groups) * n_assets)
         self._probe_sources(self._choose_crs())
+        self._log_s2_offsets()
         bounds = geometry.snap_bounds(
             self.aoi_bounds, self.resolution, self.grid_origin
         )
@@ -665,10 +705,12 @@ class Downloader:
         with cutline as cutline_kwargs:
             kwargs.update(cutline_kwargs)
             for attempt in (1, 2):
-                sources = [
-                    self._source(it, asset) for it in items if asset in it["assets"]
-                ]
                 try:
+                    sources = [
+                        self._warp_source(it, asset)
+                        for it in items
+                        if asset in it["assets"]
+                    ]
                     ds = gdal.Warp(dst, sources, **kwargs)
                     if ds is None:
                         raise RuntimeError(gdal.GetLastErrorMsg() or "gdal.Warp failed")
